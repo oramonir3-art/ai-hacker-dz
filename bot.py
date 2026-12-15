@@ -3,7 +3,7 @@ import re
 import socket
 import ipaddress
 import httpx
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -26,13 +26,20 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url = context.args[0].strip()
-    parsed = urlsplit(url)
 
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError
+
+        if parsed.username or parsed.password:
+            raise ValueError
+
+        host = parsed.hostname.encode("idna").decode("ascii").lower()
+    except (ValueError, UnicodeError):
         await update.message.reply_text("❌ الرابط غير صالح.")
         return
 
-    host = parsed.hostname.lower()
     risks = []
 
     if parsed.scheme != "https":
@@ -44,11 +51,15 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         pass
 
-    if host.startswith("xn--") or ".xn--" in host:
+    if "xn--" in host:
         risks.append("النطاق يحتوي على Punycode")
 
-    shorteners = ["bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd"]
-    if any(host == s or host.endswith("." + s) for s in shorteners):
+    shorteners = [
+        "bit.ly", "tinyurl.com", "t.co",
+        "goo.gl", "is.gd", "ow.ly", "cutt.ly"
+    ]
+
+    if any(host == item or host.endswith("." + item) for item in shorteners):
         risks.append("الرابط يستعمل خدمة اختصار")
 
     if len(host.split(".")) > 4:
@@ -56,11 +67,30 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     suspicious = [
         "login", "verify", "wallet", "password",
-        "free-gift", "secure-account", "claim-prize"
+        "free-gift", "secure-account", "claim-prize",
+        "signin", "banking", "confirm"
     ]
 
     if any(word in url.lower() for word in suspicious):
-        risks.append("الرابط يحتوي على كلمات تستعمل أحياناً في التصيد")
+        risks.append("الرابط يحتوي على كلمات تستعمل أحياناً في التصيّد")
+
+    query = dict(
+        item.split("=", 1) for item in parsed.query.split("&")
+        if "=" in item
+    )
+
+    redirect_keys = {
+        "url", "redirect", "redirect_url", "return",
+        "returnurl", "next", "target", "continue"
+    }
+
+    redirect_found = []
+    for key, value in query.items():
+        if key.lower() in redirect_keys:
+            redirect_found.append(value[:150])
+
+    if redirect_found:
+        risks.append("الرابط يحتوي على معامل تحويل محتمل")
 
     if len(risks) >= 3:
         level = "مرتفع 🔴"
@@ -81,7 +111,17 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         report += "لم تظهر مؤشرات اشتباه بسيطة في هذا التحليل.\n"
 
-    report += "\nملاحظة: هذا تحليل أولي وليس ضماناً بأن الرابط آمن."
+    if redirect_found:
+        report += "\nوجهة تحويل محتملة مذكورة في الرابط:\n"
+        for item in redirect_found[:3]:
+            report += f"• {item}\n"
+
+    report += (
+        "\nملاحظة: هذا تحليل ساكن للرابط فقط؛ "
+        "لم يتم فتح الموقع أو التحقق من وجهة التحويل. "
+        "النتيجة ليست ضماناً للأمان."
+    )
+
     await update.message.reply_text(report)
 
 async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
