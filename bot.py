@@ -3,7 +3,7 @@ import re
 import socket
 import ipaddress
 import httpx
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import urlsplit, urljoin, parse_qsl, unquote
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -74,10 +74,7 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if any(word in url.lower() for word in suspicious):
         risks.append("الرابط يحتوي على كلمات تستعمل أحياناً في التصيّد")
 
-    query = dict(
-        item.split("=", 1) for item in parsed.query.split("&")
-        if "=" in item
-    )
+    query = parse_qsl(parsed.query, keep_blank_values=True)
 
     redirect_keys = {
         "url", "redirect", "redirect_url", "return",
@@ -85,13 +82,53 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
 
     redirect_found = []
-    for key, value in query.items():
-        if key.lower() in redirect_keys:
-            redirect_found.append(value[:150])
+    redirect_details = []
+
+    for key, value in query:
+        if key.lower() not in redirect_keys or not value:
+            continue
+
+        candidate = value.strip()
+        for _ in range(2):
+            decoded = unquote(candidate)
+            if decoded == candidate:
+                break
+            candidate = decoded
+
+        redirect_found.append(candidate[:150])
+
+        target = urlsplit(candidate)
+        target_host = target.hostname
+
+        if not target_host and candidate.startswith("//"):
+            target_host = urlsplit("https:" + candidate).hostname
+
+        if target_host:
+            try:
+                target_host = target_host.encode("idna").decode("ascii").lower()
+                notes = []
+
+                if target.scheme and target.scheme.lower() != "https":
+                    notes.append("وجهة التحويل لا تستعمل HTTPS")
+
+                try:
+                    ipaddress.ip_address(target_host)
+                    notes.append("وجهة التحويل تستعمل عنوان IP")
+                except ValueError:
+                    pass
+
+                if "xn--" in target_host:
+                    notes.append("وجهة التحويل تحتوي على Punycode")
+
+                if notes:
+                    redirect_details.append(
+                        f"{target_host}: " + "، ".join(notes)
+                    )
+            except (ValueError, UnicodeError):
+                redirect_details.append("تعذّر تحليل نطاق وجهة التحويل")
 
     if redirect_found:
         risks.append("الرابط يحتوي على معامل تحويل محتمل")
-
     if len(risks) >= 3:
         level = "مرتفع 🔴"
     elif risks:
@@ -115,6 +152,11 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
         report += "\nوجهة تحويل محتملة مذكورة في الرابط:\n"
         for item in redirect_found[:3]:
             report += f"• {item}\n"
+
+    if redirect_details:
+        report += "\nملاحظات حول النطاق الداخلي:\n"
+        for item in redirect_details[:3]:
+            report += f"⚠️ {item}\n"
 
     report += (
         "\nملاحظة: هذا تحليل ساكن للرابط فقط؛ "
