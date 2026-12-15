@@ -1,6 +1,9 @@
-
 import os
+import re
+import socket
+import ipaddress
 import httpx
+from urllib.parse import urlsplit
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -9,25 +12,109 @@ TOKEN = os.environ.get("BOT_TOKEN")
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🛡️ مرحباً بك في AI Hacker DZ\n"
-        "بوت فحص أمان المواقع المصرح بها.\n\n"
-        "/scan رابط الموقع\n"
-        "/help المساعدة"
+        "بوت تحليل أمن المواقع والروابط.\n\n"
+        "/scan رابط الموقع - فحص الحماية\n"
+        "/analyze رابط - تحليل الرابط\n"
+        "/help - المساعدة"
     )
+
+async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text(
+            "أرسل الرابط هكذا:\n/analyze https://example.com"
+        )
+        return
+
+    url = context.args[0].strip()
+    parsed = urlsplit(url)
+
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        await update.message.reply_text("❌ الرابط غير صالح.")
+        return
+
+    host = parsed.hostname.lower()
+    risks = []
+
+    if parsed.scheme != "https":
+        risks.append("الرابط لا يستعمل HTTPS")
+
+    try:
+        ipaddress.ip_address(host)
+        risks.append("الرابط يستعمل عنوان IP مباشر")
+    except ValueError:
+        pass
+
+    if host.startswith("xn--") or ".xn--" in host:
+        risks.append("النطاق يحتوي على Punycode")
+
+    shorteners = ["bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd"]
+    if any(host == s or host.endswith("." + s) for s in shorteners):
+        risks.append("الرابط يستعمل خدمة اختصار")
+
+    if len(host.split(".")) > 4:
+        risks.append("عدد النطاقات الفرعية مرتفع")
+
+    suspicious = [
+        "login", "verify", "wallet", "password",
+        "free-gift", "secure-account", "claim-prize"
+    ]
+
+    if any(word in url.lower() for word in suspicious):
+        risks.append("الرابط يحتوي على كلمات تستعمل أحياناً في التصيد")
+
+    if len(risks) >= 3:
+        level = "مرتفع 🔴"
+    elif risks:
+        level = "متوسط 🟠"
+    else:
+        level = "منخفض مبدئياً 🟢"
+
+    report = "🔎 تقرير تحليل الرابط\n\n"
+    report += f"النطاق: {host}\n"
+    report += f"HTTPS: {'نعم ✅' if parsed.scheme == 'https' else 'لا ⚠️'}\n"
+    report += f"مستوى الاشتباه: {level}\n\n"
+
+    if risks:
+        report += "الملاحظات:\n"
+        for item in risks:
+            report += f"⚠️ {item}\n"
+    else:
+        report += "لم تظهر مؤشرات اشتباه بسيطة في هذا التحليل.\n"
+
+    report += "\nملاحظة: هذا تحليل أولي وليس ضماناً بأن الرابط آمن."
+    await update.message.reply_text(report)
 
 async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
-            "استعمل هكذا:\n/scan https://example.com"
+            "أرسل الرابط هكذا:\n/scan https://example.com"
         )
         return
 
-    url = context.args[0]
+    url = context.args[0].strip()
+    parsed = urlsplit(url)
 
-    if not url.startswith("https://"):
-        await update.message.reply_text("استعمل رابط HTTPS فقط.")
+    if parsed.scheme != "https" or not parsed.hostname:
+        await update.message.reply_text("يرجى استعمال رابط HTTPS صالح.")
+        return
+
+    if parsed.username or parsed.password:
+        await update.message.reply_text("❌ الرابط غير مقبول.")
         return
 
     try:
+        addresses = socket.getaddrinfo(
+            parsed.hostname, None, type=socket.SOCK_STREAM
+        )
+
+        for address in addresses:
+            ip = ipaddress.ip_address(address[4][0])
+            if not ip.is_global:
+                await update.message.reply_text(
+                    "❌ لا يمكن فحص عنوان داخلي أو خاص."
+                )
+                return
+
         async with httpx.AsyncClient(
             timeout=10,
             follow_redirects=False,
@@ -54,11 +141,17 @@ async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(report)
 
     except Exception:
-        await update.message.reply_text("تعذر إتمام الفحص.")
+        await update.message.reply_text(
+            "تعذر إتمام الفحص. تحقق من الرابط وحاول لاحقاً."
+        )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "استعمل البوت فقط لفحص المواقع التي تملكها أو لديك تصريح بفحصها."
+        "🛡️ AI Hacker DZ\n\n"
+        "/scan - فحص ترويسات حماية الموقع\n"
+        "/analyze - تحليل أولي للرابط\n\n"
+        "استعمل الفحص فقط على المواقع التي تملكها "
+        "أو لديك تصريح بفحصها."
     )
 
 def main():
@@ -68,6 +161,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("scan", scan))
+    app.add_handler(CommandHandler("analyze", analyze))
     app.add_handler(CommandHandler("help", help_command))
     app.run_polling()
 
