@@ -120,10 +120,13 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if "xn--" in target_host:
                     notes.append("وجهة التحويل تحتوي على Punycode")
 
+                detail = target_host
                 if notes:
-                    redirect_details.append(
-                        f"{target_host}: " + "، ".join(notes)
-                    )
+                    detail += ": " + "، ".join(notes)
+                else:
+                    detail += ": لم تظهر مؤشرات اشتباه في الفحص الساكن"
+
+                redirect_details.append(detail)
             except (ValueError, UnicodeError):
                 redirect_details.append("تعذّر تحليل نطاق وجهة التحويل")
 
