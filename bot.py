@@ -1,3 +1,4 @@
+from gamecheck import gamecheck
 import os
 import re
 import socket
@@ -247,6 +248,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("scan", scan))
     app.add_handler(CommandHandler("analyze", analyze))
+    #
+    app.add_handler(CommandHandler("gamecheck", gamecheck))
     app.add_handler(CommandHandler("help", help_command))
     app.run_polling()
 
