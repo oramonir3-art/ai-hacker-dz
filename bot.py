@@ -1,3 +1,4 @@
+from pinned_transport import PinnedHTTPTransport
 from gamecheck import gamecheck
 import os
 import re
@@ -178,54 +179,73 @@ async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url = context.args[0].strip()
-    parsed = urlsplit(url)
-
-    if parsed.scheme != "https" or not parsed.hostname:
-        await update.message.reply_text("يرجى استعمال رابط HTTPS صالح.")
-        return
-
-    if parsed.username or parsed.password:
-        await update.message.reply_text("❌ الرابط غير مقبول.")
-        return
-
     try:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError("Invalid HTTPS URL")
+
+        if parsed.username or parsed.password:
+            raise ValueError("Credentials are not allowed")
+
+        if parsed.port not in (None, 443):
+            raise ValueError("Only port 443 is allowed")
+
+        host = parsed.hostname.encode("idna").decode("ascii").lower()
         addresses = socket.getaddrinfo(
-            parsed.hostname, None, type=socket.SOCK_STREAM
+            host, 443, type=socket.SOCK_STREAM
         )
 
-        for address in addresses:
-            ip = ipaddress.ip_address(address[4][0])
-            if not ip.is_global:
-                await update.message.reply_text(
-                    "❌ لا يمكن فحص عنوان داخلي أو خاص."
-                )
-                return
+        ips = list({
+            str(ipaddress.ip_address(item[4][0]))
+            for item in addresses
+        })
+
+        if not ips or any(
+            not ipaddress.ip_address(ip).is_global for ip in ips
+        ):
+            await update.message.reply_text(
+                "❌ تم رفض الفحص: العنوان ليس عاماً وآمناً."
+            )
+            return
+
+        selected_ip = ips[0]
+
+        transport = PinnedHTTPTransport(host, selected_ip)
 
         async with httpx.AsyncClient(
-            timeout=10,
+            transport=transport,
             follow_redirects=False,
-            trust_env=False
+            trust_env=False,
+            timeout=10
         ) as client:
-            response = await client.get(url)
+            async with client.stream("HEAD", url) as response:
+                headers = response.headers
+                checks = {
+                    "HSTS": "strict-transport-security",
+                    "CSP": "content-security-policy",
+                    "X-Frame-Options": "x-frame-options",
+                    "X-Content-Type-Options": "x-content-type-options"
+                }
 
-        headers = response.headers
-        checks = {
-            "HSTS": "strict-transport-security",
-            "CSP": "content-security-policy",
-            "X-Frame-Options": "x-frame-options",
-            "X-Content-Type-Options": "x-content-type-options"
-        }
+                report = "🛡️ تقرير الفحص الأولي\n\n"
+                report += f"النطاق: {host}\n"
+                report += f"IP: {selected_ip}\n"
+                report += f"HTTP: {response.status_code}\n"
+                report += "TLS: تم التحقق من الشهادة ✅\n\n"
 
-        report = "🛡️ تقرير الفحص الأولي\n\n"
-        report += f"الرابط: {url}\n"
-        report += f"HTTP: {response.status_code}\n\n"
+                for name, header in checks.items():
+                    status = (
+                        "موجود ✅" if header in headers
+                        else "غير موجود ⚠️"
+                    )
+                    report += f"{name}: {status}\n"
 
-        for name, header in checks.items():
-            status = "موجود ✅" if header in headers else "غير موجود ⚠️"
-            report += f"{name}: {status}\n"
+                await update.message.reply_text(report)
 
-        await update.message.reply_text(report)
-
+    except ValueError:
+        await update.message.reply_text(
+            "❌ الرابط غير صالح أو المنفذ غير مسموح."
+        )
     except Exception:
         await update.message.reply_text(
             "تعذر إتمام الفحص. تحقق من الرابط وحاول لاحقاً."
